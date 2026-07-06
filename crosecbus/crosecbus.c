@@ -17,6 +17,22 @@ int (*ec_readmem)(int offset, int bytes, void* dest);
 
 #define bool int
 #define MS_IN_US 1000
+#define CROSEC_MAX_EVENT_SUBSCRIBERS 16
+
+typedef struct _CROSEC_EVENT_REGISTRATION {
+	LIST_ENTRY Link;
+	PCROSECBUS_CONTEXT Owner;
+	WDFOBJECT Object;
+	UINT64 EventMask;
+	PCROSEC_EVENT_CALLBACK Callback;
+	PVOID CallbackContext;
+	EX_RUNDOWN_REF Rundown;
+	BOOLEAN Linked;
+} CROSEC_EVENT_REGISTRATION, *PCROSEC_EVENT_REGISTRATION;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(
+	CROSEC_EVENT_REGISTRATION,
+	GetCrosEcEventRegistration);
 
 BOOLEAN OnInterruptIsr(
 	WDFINTERRUPT Interrupt,
@@ -129,6 +145,146 @@ static INT CrosEcReadMem(
 {
 	UNREFERENCED_PARAMETER(pDevice);
 	return ec_readmem(offset, bytes, dest);
+}
+
+static NTSTATUS CrosEcRegisterEventCallback(
+	IN PVOID Context,
+	IN UINT64 EventMask,
+	IN PCROSEC_EVENT_CALLBACK Callback,
+	IN PVOID CallbackContext,
+	OUT PVOID* RegistrationHandle
+)
+{
+	PCROSECBUS_CONTEXT pDevice = (PCROSECBUS_CONTEXT)Context;
+	PCROSEC_EVENT_REGISTRATION registration;
+	WDF_OBJECT_ATTRIBUTES attributes;
+	WDFOBJECT registrationObject;
+	NTSTATUS status;
+
+	if (!pDevice || !Callback || !RegistrationHandle ||
+		EventMask == 0 || (EventMask & ~CROSEC_EVENT_MASK_ALL) != 0) {
+		return STATUS_INVALID_PARAMETER;
+	}
+
+	if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+		return STATUS_INVALID_DEVICE_STATE;
+	}
+
+	*RegistrationHandle = NULL;
+	WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(
+		&attributes,
+		CROSEC_EVENT_REGISTRATION);
+	attributes.ParentObject = pDevice->FxDevice;
+
+	status = WdfObjectCreate(&attributes, &registrationObject);
+	if (!NT_SUCCESS(status)) {
+		return status;
+	}
+
+	registration = GetCrosEcEventRegistration(registrationObject);
+	RtlZeroMemory(registration, sizeof(*registration));
+	registration->Owner = pDevice;
+	registration->Object = registrationObject;
+	registration->EventMask = EventMask;
+	registration->Callback = Callback;
+	registration->CallbackContext = CallbackContext;
+	registration->Linked = TRUE;
+	ExInitializeRundownProtection(&registration->Rundown);
+
+	WdfWaitLockAcquire(pDevice->EventRegistrationLock, NULL);
+	if (pDevice->EventRegistrationCount >= CROSEC_MAX_EVENT_SUBSCRIBERS) {
+		WdfWaitLockRelease(pDevice->EventRegistrationLock);
+		WdfObjectDelete(registrationObject);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+	InsertTailList(&pDevice->EventRegistrations, &registration->Link);
+	pDevice->EventRegistrationCount++;
+	WdfWaitLockRelease(pDevice->EventRegistrationLock);
+
+	*RegistrationHandle = (PVOID)registrationObject;
+	return STATUS_SUCCESS;
+}
+
+static VOID CrosEcUnregisterEventCallback(
+	IN PVOID Context,
+	IN PVOID RegistrationHandle
+)
+{
+	PCROSECBUS_CONTEXT pDevice = (PCROSECBUS_CONTEXT)Context;
+	WDFOBJECT registrationObject = (WDFOBJECT)RegistrationHandle;
+	PCROSEC_EVENT_REGISTRATION registration;
+	BOOLEAN removed = FALSE;
+
+	if (!pDevice || !registrationObject || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+		return;
+	}
+
+	registration = GetCrosEcEventRegistration(registrationObject);
+	if (registration->Owner != pDevice) {
+		return;
+	}
+
+	WdfWaitLockAcquire(pDevice->EventRegistrationLock, NULL);
+	if (registration->Linked) {
+		RemoveEntryList(&registration->Link);
+		registration->Linked = FALSE;
+		pDevice->EventRegistrationCount--;
+		removed = TRUE;
+	}
+	WdfWaitLockRelease(pDevice->EventRegistrationLock);
+
+	if (removed) {
+		/*
+		 * Guarantees that no callback is running, or can start running,
+		 * when UnregisterEventCallback returns. A client must not call
+		 * unregister recursively from inside its own callback.
+		 */
+		ExWaitForRundownProtectionRelease(&registration->Rundown);
+		WdfObjectDelete(registrationObject);
+	}
+}
+
+static VOID CrosEcPublishEvent(
+	IN PCROSECBUS_CONTEXT pDevice,
+	IN const CROSEC_EVENT* Event
+)
+{
+	WDFOBJECT subscribers[CROSEC_MAX_EVENT_SUBSCRIBERS];
+	PLIST_ENTRY entry;
+	ULONG count = 0;
+	ULONG i;
+	UINT64 eventMask;
+
+	if (!pDevice || !Event || Event->Type >= CrosEcEventTypeCount) {
+		return;
+	}
+
+	eventMask = CROSEC_EVENT_MASK(Event->Type);
+
+	WdfWaitLockAcquire(pDevice->EventRegistrationLock, NULL);
+	for (entry = pDevice->EventRegistrations.Flink;
+		entry != &pDevice->EventRegistrations &&
+			count < CROSEC_MAX_EVENT_SUBSCRIBERS;
+		entry = entry->Flink) {
+		PCROSEC_EVENT_REGISTRATION registration =
+			CONTAINING_RECORD(entry, CROSEC_EVENT_REGISTRATION, Link);
+
+		if ((registration->EventMask & eventMask) != 0 &&
+			ExAcquireRundownProtection(&registration->Rundown)) {
+			WdfObjectReference(registration->Object);
+			subscribers[count++] = registration->Object;
+		}
+	}
+	WdfWaitLockRelease(pDevice->EventRegistrationLock);
+
+	for (i = 0; i < count; i++) {
+		PCROSEC_EVENT_REGISTRATION registration =
+			GetCrosEcEventRegistration(subscribers[i]);
+
+		registration->Callback(registration->CallbackContext, Event);
+		ExReleaseRundownProtection(&registration->Rundown);
+		WdfObjectDereference(subscribers[i]);
+	}
 }
 
 NTSTATUS
@@ -538,7 +694,16 @@ BOOLEAN OnInterruptIsr(
 		(UINT8*)&r, sizeof(r));
 	if (NT_SUCCESS(status) && r.mask != 0 &&
 		!(r.mask & EC_HOST_EVENT_MASK(EC_HOST_EVENT_INVALID))) {
+		CROSEC_EVENT notification;
 		struct ec_params_host_event_mask p;
+
+		RtlZeroMemory(&notification, sizeof(notification));
+		notification.Size = sizeof(notification);
+		notification.Version = CROSEC_EVENT_VERSION_1;
+		notification.Type = CrosEcEventHostEvents;
+		notification.Data.HostEvents.Mask = r.mask;
+		CrosEcPublishEvent(pDevice, &notification);
+
 		p.mask = r.mask;                 /* clear exactly the bits we observed */
 		send_ec_command(pDevice, EC_CMD_HOST_EVENT_CLEAR_B, 0,
 			(UINT8*)&p, sizeof(p), NULL, 0);
@@ -565,13 +730,83 @@ BOOLEAN OnInterruptIsr(
 		handled = TRUE;
 		type = event.event_type & EC_MKBP_EVENT_TYPE_MASK;
 		if (type == EC_MKBP_EVENT_BUTTON) {
+			CROSEC_EVENT notification;
+			UINT32 buttonState;
+
+			RtlCopyMemory(&buttonState, &event.data.buttons,
+				sizeof(buttonState));
+			RtlZeroMemory(&notification, sizeof(notification));
+			notification.Size = sizeof(notification);
+			notification.Version = CROSEC_EVENT_VERSION_1;
+			notification.Type = CrosEcEventButtons;
+			notification.Data.Buttons.State = buttonState;
+			CrosEcPublishEvent(pDevice, &notification);
+
+			/* Preserve the existing keyboard callback ABI for buttons. */
 			if (pDevice->CSButtonsCallback) {
 				CSVivaldiSettingsArg newArg;
 				RtlZeroMemory(&newArg, sizeof(CSVivaldiSettingsArg));
 				newArg.argSz = sizeof(CSVivaldiSettingsArg);
 				newArg.settingsRequest = CSVivaldiRequestUpdateButton;
-				newArg.args.button.button = (UINT8)event.data.buttons;
+				newArg.args.button.button = (UINT8)buttonState;
 				ExNotifyCallback(pDevice->CSButtonsCallback, &newArg, NULL);
+			}
+		}
+		else if (type == EC_MKBP_EVENT_KEY_MATRIX) {
+			CROSEC_EVENT notification;
+
+			RtlZeroMemory(&notification, sizeof(notification));
+			notification.Size = sizeof(notification);
+			notification.Version = CROSEC_EVENT_VERSION_1;
+			notification.Type = CrosEcEventKeyMatrix;
+			notification.Data.KeyMatrix.Length =
+				(UINT8)sizeof(event.data.key_matrix);
+			RtlCopyMemory(notification.Data.KeyMatrix.Matrix,
+				event.data.key_matrix,
+				sizeof(event.data.key_matrix));
+			CrosEcPublishEvent(pDevice, &notification);
+		}
+		else if (type == EC_MKBP_EVENT_SWITCH) {
+			CROSEC_EVENT notification;
+			UINT32 switchState;
+
+			RtlCopyMemory(&switchState, &event.data.switches,
+				sizeof(switchState));
+			RtlZeroMemory(&notification, sizeof(notification));
+			notification.Size = sizeof(notification);
+			notification.Version = CROSEC_EVENT_VERSION_1;
+			notification.Type = CrosEcEventSwitches;
+			notification.Data.Switches.State = switchState;
+			CrosEcPublishEvent(pDevice, &notification);
+		}
+		else if (type == EC_MKBP_EVENT_HOST_EVENT ||
+			type == EC_MKBP_EVENT_HOST_EVENT64) {
+			CROSEC_EVENT notification;
+			UINT64 hostEvents = 0;
+
+			if (type == EC_MKBP_EVENT_HOST_EVENT) {
+				UINT32 hostEvents32;
+				RtlCopyMemory(&hostEvents32, &event.data.host_event,
+					sizeof(hostEvents32));
+				hostEvents = hostEvents32;
+			}
+			else {
+				RtlCopyMemory(&hostEvents, &event.data.host_event64,
+					sizeof(hostEvents));
+			}
+
+			/*
+			 * Bit 32 is an invalid-read sentinel rather than an event. If it
+			 * appears, none of the bits in this payload are trustworthy.
+			 */
+			if ((hostEvents &
+				EC_HOST_EVENT_MASK(EC_HOST_EVENT_INVALID)) == 0) {
+				RtlZeroMemory(&notification, sizeof(notification));
+				notification.Size = sizeof(notification);
+				notification.Version = CROSEC_EVENT_VERSION_1;
+				notification.Type = CrosEcEventHostEvents;
+				notification.Data.HostEvents.Mask = hostEvents;
+				CrosEcPublishEvent(pDevice, &notification);
 			}
 		}
 
@@ -713,6 +948,18 @@ IN PWDFDEVICE_INIT DeviceInit
 	}
 
 	devContext = GetDeviceContext(device);
+	devContext->FxDevice = device;
+	InitializeListHead(&devContext->EventRegistrations);
+	devContext->EventRegistrationCount = 0;
+
+	WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+	attributes.ParentObject = device;
+	status = WdfWaitLockCreate(&attributes, &devContext->EventRegistrationLock);
+	if (!NT_SUCCESS(status)) {
+		CrosEcBusPrint(DEBUG_LEVEL_ERROR, DBG_PNP,
+			"Event registration lock creation failed 0x%x\n", status);
+		return status;
+	}
 
 	DECLARE_CONST_UNICODE_STRING(dosDeviceName, SYMBOLIC_NAME_STRING);
 
@@ -788,8 +1035,38 @@ IN PWDFDEVICE_INIT DeviceInit
 		}
 	}
 
+	{ // V3
+		CROSEC_INTERFACE_STANDARD_V3 CrosEcInterface;
+		RtlZeroMemory(&CrosEcInterface, sizeof(CrosEcInterface));
+
+		CrosEcInterface.InterfaceHeader.Size = sizeof(CrosEcInterface);
+		CrosEcInterface.InterfaceHeader.Version = 3;
+		CrosEcInterface.InterfaceHeader.Context = (PVOID)devContext;
+		CrosEcInterface.InterfaceHeader.InterfaceReference =
+			WdfDeviceInterfaceReferenceNoOp;
+		CrosEcInterface.InterfaceHeader.InterfaceDereference =
+			WdfDeviceInterfaceDereferenceNoOp;
+
+		CrosEcInterface.CmdXferStatus = CrosEcCmdXferStatus;
+		CrosEcInterface.CheckFeatures = CrosEcCheckFeatures;
+		CrosEcInterface.ReadEcMem = CrosEcReadMem;
+		CrosEcInterface.RegisterEventCallback = CrosEcRegisterEventCallback;
+		CrosEcInterface.UnregisterEventCallback = CrosEcUnregisterEventCallback;
+
+		WDF_QUERY_INTERFACE_CONFIG_INIT(&qiConfig,
+			(PINTERFACE)&CrosEcInterface,
+			&GUID_CROSEC_INTERFACE_STANDARD_V3,
+			NULL);
+
+		status = WdfDeviceAddQueryInterface(device, &qiConfig);
+		if (!NT_SUCCESS(status)) {
+			CrosEcBusPrint(DEBUG_LEVEL_ERROR, DBG_PNP,
+				"WdfDeviceAddQueryInterface V3 failed 0x%x\n", status);
+			return status;
+		}
+	}
+
 	devContext->KernelAccessesWaiting = 0;
-	devContext->FxDevice = device;
 
 	return status;
 }
