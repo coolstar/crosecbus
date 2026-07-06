@@ -6,6 +6,15 @@
 #include "comm-host.h"
 #include "userspaceQueue.h"
 
+/* --- transport-neutral globals (declared extern in comm-host.h) --- */
+/* Defined here so they exist on every architecture, independent of which
+ * transport backend (LPC/MEC on x86, SPI on ARM) is compiled in. */
+UINT32 ec_max_outsize, ec_max_insize;
+int (*ec_command_proto)(UINT16 command, UINT8 version,
+	const void* outdata, int outsize,
+	void* indata, int insize);
+int (*ec_readmem)(int offset, int bytes, void* dest);
+
 #define bool int
 #define MS_IN_US 1000
 
@@ -151,6 +160,8 @@ Status
 	PCROSECBUS_CONTEXT pDevice = GetDeviceContext(FxDevice);
 	NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
 	WDF_INTERRUPT_CONFIG interruptConfig;
+	LARGE_INTEGER spiConnId = { 0 };
+	BOOLEAN foundSpi = FALSE;
 
 	UNREFERENCED_PARAMETER(FxResourcesRaw);
 
@@ -165,8 +176,6 @@ Status
 	for (ULONG i = 0; i < resourceCount; i++)
 	{
 		PCM_PARTIAL_RESOURCE_DESCRIPTOR pDescriptor, pDescriptorRaw;
-		UCHAR Class;
-		UCHAR Type;
 
 		pDescriptor = WdfCmResourceListGetDescriptor(
 			FxResourcesTranslated, i);
@@ -201,6 +210,22 @@ Status
 			}
 
 			DbgPrint("Found Sync GPIO!\n");
+			break;
+
+		case CmResourceTypeConnection:
+			//
+			// An SPI serial-bus connection means the EC is on SPI (e.g. MT8192
+			// on ARM). Capture the connection id; we open it as an SPB target.
+			//
+			if (pDescriptor->u.Connection.Class == CM_RESOURCE_CONNECTION_CLASS_SERIAL &&
+				pDescriptor->u.Connection.Type == CM_RESOURCE_CONNECTION_TYPE_SERIAL_SPI)
+			{
+				spiConnId.LowPart = pDescriptor->u.Connection.IdLowPart;
+				spiConnId.HighPart = pDescriptor->u.Connection.IdHighPart;
+				foundSpi = TRUE;
+			}
+			break;
+
 		default:
 			//
 			// Ignoring all other resource types.
@@ -222,7 +247,22 @@ Status
 		return status;
 	}
 
-	status = comm_init_lpc();
+	//
+	// Select the EC transport: SPI if the firmware gave us an SPI serial-bus
+	// connection; otherwise fall back to LPC on x86, or fail on ARM (no LPC).
+	//
+	if (foundSpi) {
+		status = comm_init_spi(FxDevice, spiConnId);
+	}
+	else {
+#if defined(_AMD64_) || defined(_X86_)
+		status = comm_init_lpc();
+#else
+		CrosEcBusPrint(DEBUG_LEVEL_ERROR, DBG_INIT,
+			"No SPI resources and LPC is unavailable on this architecture\n");
+		status = STATUS_DEVICE_CONFIGURATION_ERROR;
+#endif
+	}
 	if (!NT_SUCCESS(status)) {
 		return status;
 	}
@@ -347,6 +387,8 @@ Status
 
 	PCROSECBUS_CONTEXT pDevice = GetDeviceContext(FxDevice);
 	UNREFERENCED_PARAMETER(FxResourcesTranslated);
+
+	comm_release_spi(); // closes the SPB target if SPI transport was used (no-op otherwise)
 
 	if (pDevice->S0ixNotifyAcpiInterface.Context) { //Used for S0ix notifications
 		pDevice->S0ixNotifyAcpiInterface.UnregisterForDeviceNotifications(pDevice->S0ixNotifyAcpiInterface.Context);
@@ -475,36 +517,54 @@ BOOLEAN OnInterruptIsr(
 
 	WDFDEVICE Device = WdfInterruptGetDevice(Interrupt);
 	PCROSECBUS_CONTEXT pDevice = GetDeviceContext(Device);
+	BOOLEAN handled = FALSE;
+	struct ec_response_host_event_mask r = { 0 };
+	NTSTATUS status;
+	int drained;
 
-	const uint32_t mkbp_mask =
-		EC_HOST_EVENT_MASK(EC_HOST_EVENT_MKBP);
-	struct ec_response_host_event_mask r;
-
-	NTSTATUS status = send_ec_command(pDevice, EC_CMD_HOST_EVENT_GET_B, 0, NULL, 0, (UINT8*)&r, sizeof(r));
-	if (!NT_SUCCESS(status)) {
-		goto out;
-	}
-
-	if (r.mask & EC_HOST_EVENT_MASK(EC_HOST_EVENT_INVALID)) {
-		goto out;
-	}
-
-	if (r.mask & mkbp_mask) {
+	/*
+	 * On this board the GpioInt is the EC's host-event line (level, active-low):
+	 * the EC holds it asserted while any pending host event remains in its "B"
+	 * (SCI/wake) copy. Acknowledge by reading that mask and clearing exactly the
+	 * bits that are set. This is what deasserts the line.
+	 *
+	 * The previous handler only cleared the single EC_HOST_EVENT_MKBP bit, and
+	 * only when that bit was set. The real pending events here are AC/BATTERY/
+	 * PD_MCU/USB_MUX/etc. (no MKBP bit), so it cleared nothing and the level line
+	 * stormed. (On x86 these host events are serviced by the EC's SCI -> ACPI
+	 * _Qxx path, not this GPIO, which is why LPC never saw it.)
+	 */
+	status = send_ec_command(pDevice, EC_CMD_HOST_EVENT_GET_B, 0, NULL, 0,
+		(UINT8*)&r, sizeof(r));
+	if (NT_SUCCESS(status) && r.mask != 0 &&
+		!(r.mask & EC_HOST_EVENT_MASK(EC_HOST_EVENT_INVALID))) {
 		struct ec_params_host_event_mask p;
-		p.mask = mkbp_mask;
+		p.mask = r.mask;                 /* clear exactly the bits we observed */
+		send_ec_command(pDevice, EC_CMD_HOST_EVENT_CLEAR_B, 0,
+			(UINT8*)&p, sizeof(p), NULL, 0);
+		handled = TRUE;
+	}
 
-		status = send_ec_command(pDevice, EC_CMD_HOST_EVENT_CLEAR_B, 0, (UINT8*)&p, sizeof(p), NULL, 0);
-		if (!NT_SUCCESS(status)) {
-			goto out;
-		}
-
+	/*
+	 * Also drain the MKBP event queue (buttons, switches) on ECs that use it.
+	 * Each GET_NEXT_EVENT dequeues one event; the EC sets EC_MKBP_HAS_MORE_EVENTS
+	 * in event_type while more remain. Stop as soon as that bit is clear so we do
+	 * NOT issue an extra GET_NEXT_EVENT that returns EC_RES_UNAVAILABLE -- the EC
+	 * logs that empty poll as "HC 0x67 err 9" on its console. (Matches Linux
+	 * cros_ec, which loops on the has-more bit rather than polling until empty.)
+	 * Bounded so a misbehaving EC can't wedge the ISR.
+	 */
+	for (drained = 0; drained < 64; drained++) {
 		struct ec_response_get_next_event event = { 0 };
-		status = send_ec_command(pDevice, EC_CMD_GET_NEXT_EVENT, 0, NULL, 0, (UINT8*)&event, sizeof(event));
-		if (!NT_SUCCESS(status)) {
-			goto out;
-		}
+		UINT8 type;
+		status = send_ec_command(pDevice, EC_CMD_GET_NEXT_EVENT, 0, NULL, 0,
+			(UINT8*)&event, sizeof(event));
+		if (!NT_SUCCESS(status))
+			break;
 
-		if (event.event_type == EC_MKBP_EVENT_BUTTON) {
+		handled = TRUE;
+		type = event.event_type & EC_MKBP_EVENT_TYPE_MASK;
+		if (type == EC_MKBP_EVENT_BUTTON) {
 			if (pDevice->CSButtonsCallback) {
 				CSVivaldiSettingsArg newArg;
 				RtlZeroMemory(&newArg, sizeof(CSVivaldiSettingsArg));
@@ -514,11 +574,13 @@ BOOLEAN OnInterruptIsr(
 				ExNotifyCallback(pDevice->CSButtonsCallback, &newArg, NULL);
 			}
 		}
-		return TRUE;
+
+		/* No EC_MKBP_HAS_MORE_EVENTS -> that was the last queued event. */
+		if (!(event.event_type & EC_MKBP_HAS_MORE_EVENTS))
+			break;
 	}
 
-out:
-	return FALSE;
+	return handled;
 }
 
 NTSTATUS CrosEcBusSleepEvent(

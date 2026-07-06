@@ -1,5 +1,8 @@
 #include "driver.h"
-#include "comm-host.h" 
+#include "comm-host.h"
+
+/* MEC LPC uses x86/x64 port I/O; not available on ARM. */
+#if defined(_AMD64_) || defined(_X86_)
 
 static __inline void outb(unsigned char __val, unsigned int __port) {
 	WRITE_PORT_UCHAR((PUCHAR)__port, __val);
@@ -191,3 +194,5 @@ NTSTATUS comm_init_lpc_mec(void)
 
 	return STATUS_SUCCESS;
 }
+
+#endif /* defined(_AMD64_) || defined(_X86_) */
