@@ -26,7 +26,10 @@ Protocols Implemented:
 * LPC v2
 * LPC v3 (Most Chromebooks)
 * MEC LPC (Braswell/Skylake Chromebooks, Framework laptop)
+* SPI/SPB v3 (ARM Chromebooks, e.g. MediaTek Kompanio)
 
 Note: Framework laptop does not implement GOOG0004 ACPI device. Override DSDT/SSDT with testsigning or with OpenCore to add it. (See https://github.com/coreboot/coreboot/blob/master/src/ec/google/chromeec/acpi/cros_ec.asl for an example)
 
 Tested on HP Chromebook 14b (Ryzen 3 3250C)
+
+The SPI/SPB transport was tested on the Asus Chromebook CM3200 (MediaTek Kompanio 820).

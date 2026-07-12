@@ -1,6 +1,10 @@
 #include "driver.h"
 #include "comm-host.h"
 
+/* LPC uses x86/x64 port I/O (READ/WRITE_PORT_*); it does not exist on ARM.
+ * On ARM64 the whole file compiles to nothing and the SPI transport is used. */
+#if defined(_AMD64_) || defined(_X86_)
+
 static __inline void outb(unsigned char __val, unsigned int __port) {
 	WRITE_PORT_UCHAR((PUCHAR)__port, __val);
 }
@@ -24,14 +28,9 @@ static __inline unsigned short inw(unsigned int __port) {
 static ULONG CrosEcBusDebugLevel = 100;
 static ULONG CrosEcBusDebugCatagories = DBG_INIT || DBG_PNP || DBG_IOCTL;
 
-UINT32 ec_max_outsize, ec_max_insize;
-
+/* ec_max_outsize/insize, ec_command_proto, ec_readmem are defined in comm-spi.c
+ * (transport-neutral, present on all arches). LPC only owns ec_lpc_ops. */
 lpc_driver_ops ec_lpc_ops = {0};
-
-int (*ec_command_proto)(UINT16 command, UINT8 version,
-	const void* outdata, int outsize,
-	void* indata, int insize);
-int (*ec_readmem)(int offset, int bytes, void* dest);
 
 /*
  * Wait for the EC to be unbusy.  Returns 0 if unbusy, non-zero if
@@ -397,3 +396,5 @@ NTSTATUS comm_init_lpc(void)
 	}
 	return STATUS_SUCCESS;
 }
+
+#endif /* defined(_AMD64_) || defined(_X86_) */

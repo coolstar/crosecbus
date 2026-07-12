@@ -74,6 +74,9 @@ DEFINE_GUID(GUID_CROSEC_INTERFACE_STANDARD,
 DEFINE_GUID(GUID_CROSEC_INTERFACE_STANDARD_V2,
     0xad8649fa, 0x7c71, 0x11ed, 0xb6, 0x3c, 0x00, 0x15, 0x5d, 0xa4, 0x49, 0xad);
 
+DEFINE_GUID(GUID_CROSEC_INTERFACE_STANDARD_V3,
+    0xf3e02695, 0xfb64, 0x40cf, 0x91, 0x31, 0xd5, 0xe5, 0x27, 0xd5, 0x3b, 0xea);
+
 typedef enum {
     CSVivaldiRequestUpdateButton = 0x101
 } CSVivaldiRequest;
@@ -90,6 +93,73 @@ typedef struct CSVivaldiSettingsArg {
 } CSVivaldiSettingsArg, * PCSVivaldiSettingsArg;
 #include <poppack.h>
 
+#define CROSEC_EVENT_VERSION_1 1
+#define CROSEC_MATRIX_MAX 16
+
+typedef enum _CROSEC_EVENT_TYPE {
+    CrosEcEventKeyMatrix = 0,
+    CrosEcEventButtons,
+    CrosEcEventSwitches,
+    CrosEcEventHostEvents,
+    CrosEcEventTypeCount
+} CROSEC_EVENT_TYPE;
+
+#define CROSEC_EVENT_MASK(EventType) (1ULL << (EventType))
+#define CROSEC_EVENT_MASK_ALL \
+    ((1ULL << CrosEcEventTypeCount) - 1ULL)
+
+/*
+ * Stable, naturally aligned event record delivered by interface V3. Event is
+ * valid only for the duration of the callback. Callbacks run at PASSIVE_LEVEL
+ * in the EC interrupt thread and must return promptly; clients that need EC
+ * commands or ACPI evaluation should queue their own work item. A client must
+ * not call UnregisterEventCallback recursively from its callback.
+ */
+typedef struct _CROSEC_EVENT {
+    UINT32 Size;
+    UINT16 Version;
+    UINT16 Type; /* CROSEC_EVENT_TYPE */
+    union {
+        struct {
+            UINT8 Length;
+            UINT8 Matrix[CROSEC_MATRIX_MAX];
+        } KeyMatrix;
+        struct {
+            UINT32 State;
+        } Buttons;
+        struct {
+            UINT32 State;
+        } Switches;
+        struct {
+            UINT64 Mask;
+        } HostEvents;
+    } Data;
+} CROSEC_EVENT, *PCROSEC_EVENT;
+
+typedef
+VOID
+(*PCROSEC_EVENT_CALLBACK) (
+    IN PVOID CallbackContext,
+    IN const CROSEC_EVENT* Event
+    );
+
+typedef
+NTSTATUS
+(*PCROSEC_REGISTER_EVENT_CALLBACK) (
+    IN PVOID Context,
+    IN UINT64 EventMask,
+    IN PCROSEC_EVENT_CALLBACK Callback,
+    IN PVOID CallbackContext,
+    OUT PVOID* RegistrationHandle
+    );
+
+typedef
+VOID
+(*PCROSEC_UNREGISTER_EVENT_CALLBACK) (
+    IN PVOID Context,
+    IN PVOID RegistrationHandle
+    );
+
 //
 // Interface for getting and setting power level etc.,
 //
@@ -105,6 +175,15 @@ typedef struct _CROSEC_INTERFACE_STANDARD_V2 {
     PCROSEC_CHECK_FEATURES           CheckFeatures;
     PCROSEC_READ_MEM                 ReadEcMem;
 } CROSEC_INTERFACE_STANDARD_V2, * PCROSEC_INTERFACE_STANDARD_V2;
+
+typedef struct _CROSEC_INTERFACE_STANDARD_V3 {
+    INTERFACE                        InterfaceHeader;
+    PCROSEC_CMD_XFER_STATUS          CmdXferStatus;
+    PCROSEC_CHECK_FEATURES           CheckFeatures;
+    PCROSEC_READ_MEM                 ReadEcMem;
+    PCROSEC_REGISTER_EVENT_CALLBACK  RegisterEventCallback;
+    PCROSEC_UNREGISTER_EVENT_CALLBACK UnregisterEventCallback;
+} CROSEC_INTERFACE_STANDARD_V3, * PCROSEC_INTERFACE_STANDARD_V3;
 
 typedef struct _CROSECBUS_CONTEXT
 {
@@ -123,6 +202,10 @@ typedef struct _CROSECBUS_CONTEXT
     WDFINTERRUPT Interrupt;
     BOOLEAN FoundSyncGPIO;
     PCALLBACK_OBJECT CSButtonsCallback;
+
+    WDFWAITLOCK EventRegistrationLock;
+    LIST_ENTRY EventRegistrations;
+    ULONG EventRegistrationCount;
 
     //S0IX Notify
     ACPI_INTERFACE_STANDARD2 S0ixNotifyAcpiInterface;
