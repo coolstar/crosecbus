@@ -94,7 +94,10 @@ typedef struct CSVivaldiSettingsArg {
 #include <poppack.h>
 
 #define CROSEC_EVENT_VERSION_1 1
-#define CROSEC_MATRIX_MAX 16
+// Max keyboard matrix columns delivered per event. 18 covers the widest cros
+// keyboards (8x18 on v30 boards). MUST stay in sync with every consumer of the
+// CROSEC_EVENT ABI (crosecevents, croskeyboard3-arm).
+#define CROSEC_MATRIX_MAX 18
 
 typedef enum _CROSEC_EVENT_TYPE {
     CrosEcEventKeyMatrix = 0,
@@ -201,6 +204,8 @@ typedef struct _CROSECBUS_CONTEXT
 
     WDFINTERRUPT Interrupt;
     BOOLEAN FoundSyncGPIO;
+    UINT8 KeyboardCols;   // EC keyboard matrix column count (MKBP_INFO), 0 until known
+    UINT8 EventVersion;   // highest supported EC_CMD_GET_NEXT_EVENT version (0 or 1)
     PCALLBACK_OBJECT CSButtonsCallback;
 
     WDFWAITLOCK EventRegistrationLock;

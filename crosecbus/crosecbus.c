@@ -633,6 +633,34 @@ Status
 
 	send_ec_command(pDevice, EC_CMD_MOTION_SENSE_CMD, 1, (UINT8*)&params, sizeof(params), (UINT8*)&resp, sizeof(resp)); //Ignore response as device may not have sensors
 
+	// Learn the keyboard matrix width and pick the widest GET_NEXT_EVENT the EC
+	// supports. The legacy v0 event carries only 13 columns; v1 carries 16, enough
+	// to reach Ctrl/Alt (cols 13-14) on the 8x18 v30 matrix. The KEY_MATRIX handler
+	// forwards min(width, event-capacity) columns.
+	struct ec_params_mkbp_info kbInfoParams = { 0 };
+	struct ec_response_mkbp_info kbInfo = { 0 };
+	kbInfoParams.info_type = EC_MKBP_INFO_KBD;
+	pDevice->KeyboardCols = 13;   // legacy default if the EC exposes no keyboard
+	if (NT_SUCCESS(send_ec_command(pDevice, EC_CMD_MKBP_INFO, 0,
+			(UINT8*)&kbInfoParams, sizeof(kbInfoParams),
+			(UINT8*)&kbInfo, sizeof(kbInfo))) &&
+		kbInfo.cols > 0 && kbInfo.cols <= CROSEC_MATRIX_MAX) {
+		pDevice->KeyboardCols = (UINT8)kbInfo.cols;
+	}
+
+	// Only use GET_NEXT_EVENT v1 if the EC advertises it; otherwise stay on v0 so
+	// we never break event delivery on an EC that lacks the newer event.
+	struct ec_params_get_cmd_versions_v1 evReq = { 0 };
+	struct ec_response_get_cmd_versions evResp = { 0 };
+	evReq.cmd = EC_CMD_GET_NEXT_EVENT;
+	pDevice->EventVersion = 0;
+	if (NT_SUCCESS(send_ec_command(pDevice, EC_CMD_GET_CMD_VERSIONS, 1,
+			(UINT8*)&evReq, sizeof(evReq),
+			(UINT8*)&evResp, sizeof(evResp))) &&
+		(evResp.version_mask & EC_VER_MASK(1))) {
+		pDevice->EventVersion = 1;
+	}
+
 	return status;
 }
 
@@ -720,10 +748,14 @@ BOOLEAN OnInterruptIsr(
 	 * Bounded so a misbehaving EC can't wedge the ISR.
 	 */
 	for (drained = 0; drained < 64; drained++) {
-		struct ec_response_get_next_event event = { 0 };
+		// Read into the v1 layout (key_matrix[16]) but request whichever version the
+		// EC actually supports (see OnD0Entry). v1 delivers the high columns --
+		// Ctrl/Alt at cols 13-14 on the 8x18 v30 matrix -- that the 13-column v0
+		// event dropped; on a v0-only EC the EC just fills the first 13.
+		struct ec_response_get_next_event_v1 event = { 0 };
 		UINT8 type;
-		status = send_ec_command(pDevice, EC_CMD_GET_NEXT_EVENT, 0, NULL, 0,
-			(UINT8*)&event, sizeof(event));
+		status = send_ec_command(pDevice, EC_CMD_GET_NEXT_EVENT,
+			pDevice->EventVersion, NULL, 0, (UINT8*)&event, sizeof(event));
 		if (!NT_SUCCESS(status))
 			break;
 
@@ -755,15 +787,22 @@ BOOLEAN OnInterruptIsr(
 		else if (type == EC_MKBP_EVENT_KEY_MATRIX) {
 			CROSEC_EVENT notification;
 
+			// Forward as many columns as the keyboard has, capped at what the
+			// negotiated event carries (v1 => 16, v0 => 13). The EC fills only the
+			// real columns, so clamping here keeps stale tail bytes out of range.
+			UINT8 maxCols = pDevice->EventVersion >= 1 ?
+				(UINT8)sizeof(event.data.key_matrix) : 13;
+			UINT8 cols = pDevice->KeyboardCols;
+			if (cols == 0 || cols > maxCols)
+				cols = maxCols;
+
 			RtlZeroMemory(&notification, sizeof(notification));
 			notification.Size = sizeof(notification);
 			notification.Version = CROSEC_EVENT_VERSION_1;
 			notification.Type = CrosEcEventKeyMatrix;
-			notification.Data.KeyMatrix.Length =
-				(UINT8)sizeof(event.data.key_matrix);
+			notification.Data.KeyMatrix.Length = cols;
 			RtlCopyMemory(notification.Data.KeyMatrix.Matrix,
-				event.data.key_matrix,
-				sizeof(event.data.key_matrix));
+				event.data.key_matrix, cols);
 			CrosEcPublishEvent(pDevice, &notification);
 		}
 		else if (type == EC_MKBP_EVENT_SWITCH) {
