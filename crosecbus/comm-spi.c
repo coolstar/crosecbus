@@ -26,9 +26,8 @@
 #define EC_SPI_PAST_END      0xED
 #define EC_SPI_RX_BAD_DATA   0xFB
 #define EC_SPI_NOT_READY     0xFC
-#define EC_SPI_PREAMBLE_PAD  64u    /* headroom for wait-state bytes before 0xEC */
-#define EC_SPI_RX_CHUNK      64     /* bytes clocked per read while waiting for the frame */
-#define EC_SPI_RX_MAX        1024   /* max bytes to clock before giving up on the frame */
+#define EC_SPI_RX_CHUNK      32     /* one FIFO per read while waiting for 0xEC (Linux) */
+#define EC_SPI_FRAME_DEADLINE_US 200000 /* wait for 0xEC (Linux EC_MSG_DEADLINE_MS) */
 
 static ULONG CrosEcBusDebugLevel = 100;
 static ULONG CrosEcBusDebugCatagories = DBG_INIT || DBG_PNP || DBG_IOCTL;
@@ -46,14 +45,11 @@ static WDFIOTARGET g_SpbTarget = NULL;
 static LARGE_INTEGER g_PerfFreq;     /* perf-counter ticks/sec (0 until init) */
 static LARGE_INTEGER g_LastXferEnd;  /* perf counter at the last CS deassert */
 
-/* Retry a transaction when the EC didn't cleanly receive the request or we
- * didn't get a framed response (EC_SPI_RX_BAD_DATA / NOT_READY / no frame
- * start). Per Linux cros_ec_spi these are transient and safe to retry — e.g.
- * the first transaction after the EC has been idle can mis-sample the leading
- * byte ("the AP is too slow to clock out data after asserting CS"). Linux's
- * proto layer retries up to EC_COMMAND_RETRIES (50); we retry at the transport,
- * honoring the CS cooldown before each attempt. */
-#define EC_SPI_CMD_RETRIES 4
+/* Retries. A lost response usually means the EC never saw the request, so all
+ * commands are retried; ec_xfer_uncertain lets the MKBP handler resync the
+ * matrix (once the queue is empty) in case an event was lost anyway. */
+#define EC_SPI_CMD_RETRIES 5
+#define EC_SPI_RETRY_DELAY_US 2000  /* let the EC settle (edk2 CrosEcLib) */
 
 /* ---- SPB target primitives (synchronous; callers are at PASSIVE_LEVEL) ---- */
 
@@ -112,16 +108,80 @@ static void SpiCooldownStamp(void)
 
 /* ---- v3 host-command packet over SPI ---- */
 
+/*
+ * Stale-reply filter. On battery (only) the MT8192 EC sometimes answers with a
+ * byte-identical copy of its previous reply, which passes the checksum (likely
+ * the EC waking from low-power idle; a 200 us CS setup delay did not help).
+ * A reply identical to the last one is re-requested unless the request was
+ * identical too, or it carries no data and isn't a success that should have.
+ * Identical GET_NEXT_EVENT replies are always suspect. The EC most likely never
+ * saw the request, so re-sending is safe. After EC_SPI_STALE_RETRIES repeats
+ * the reply is accepted as real. Callers must hold EcLock (shared state).
+ */
+#define EC_SPI_STALE_RETRIES 2
+
+static UINT8 g_LastFrame[EC_LPC_HOST_PACKET_SIZE];
+static int g_LastFrameLen;          /* 0 = none yet */
+static UINT8 g_LastReq[sizeof(struct ec_host_request) + 256];
+static ULONG g_LastReqLen;
+
+static BOOLEAN IsStaleFrame(const UINT8* req, ULONG reqlen, UINT16 command,
+	int insize, const UINT8* frame, int len)
+{
+	const struct ec_host_response* rs = (const struct ec_host_response*)frame;
+
+	if (g_LastFrameLen != len ||
+		RtlCompareMemory(g_LastFrame, frame, len) != (SIZE_T)len)
+		return FALSE;
+	/* A data-less reply only matters if it's a success where data was expected;
+	 * identical error replies (e.g. two INVALID_COMMANDs) are normal. */
+	if (rs->data_len == 0 && (rs->result != 0 || insize == 0))
+		return FALSE;
+	if (command == EC_CMD_GET_NEXT_EVENT)
+		return TRUE;
+	if (g_LastReqLen == reqlen &&
+		RtlCompareMemory(g_LastReq, req, reqlen) == reqlen)
+		return FALSE;               /* same request, same answer */
+	return TRUE;
+}
+
+static void RememberFrame(const UINT8* req, ULONG reqlen, const UINT8* frame, int len)
+{
+	RtlCopyMemory(g_LastReq, req, reqlen);
+	g_LastReqLen = reqlen;
+	RtlCopyMemory(g_LastFrame, frame, len);
+	g_LastFrameLen = len;
+}
+
+/* Results meaning the request arrived corrupted, so the EC never ran it. */
+static BOOLEAN EcRejectedRequest(UINT16 result)
+{
+	switch (result) {
+	case EC_RES_INVALID_CHECKSUM:
+	case EC_RES_INVALID_HEADER:
+	case EC_RES_REQUEST_TRUNCATED:
+	case EC_RES_INVALID_HEADER_VERSION:
+	case EC_RES_INVALID_HEADER_CRC:
+	case EC_RES_INVALID_DATA_CRC:
+		return TRUE;
+	default:
+		return FALSE;
+	}
+}
+
 static int ec_command_spi(UINT16 command, UINT8 version,
 	const void* outdata, int outsize,
 	void* indata, int insize)
 {
 	UINT8 reqbuf[sizeof(struct ec_host_request) + 256];
-	UINT8 rx[EC_SPI_RX_MAX];
+	UINT8 chunk[EC_SPI_RX_CHUNK];
+	UINT8 resp[EC_LPC_HOST_PACKET_SIZE];   /* header + data, from just after 0xEC */
 	struct ec_host_request* rq = (struct ec_host_request*)reqbuf;
-	struct ec_host_response* rs;
+	struct ec_host_response* rs = (struct ec_host_response*)resp;
 	ULONG reqlen;
-	int csum, i, frame, attempt, scanned, total, need;
+	int csum, i, attempt, got, need, staleSeen = 0;
+	BOOLEAN frame, rejected, badHeader;
+	LARGE_INTEGER deadline;
 	int rv = -EC_RES_ERROR;        /* last (retryable) failure */
 	NTSTATUS status;
 
@@ -146,11 +206,14 @@ static int ec_command_spi(UINT16 command, UINT8 version,
 		csum += reqbuf[i];
 	rq->checksum = (UINT8)(-csum);
 
-	/*
-	 * Retry only genuine transport errors / corruption (see EC_SPI_CMD_RETRIES);
-	 * the EC simply being slow to respond is NOT a retry case -- see below.
-	 */
 	for (attempt = 0; attempt < EC_SPI_CMD_RETRIES; attempt++) {
+		if (attempt > 0) {
+			/* Callers are at PASSIVE_LEVEL. */
+			LARGE_INTEGER delay;
+			delay.QuadPart = -10LL * EC_SPI_RETRY_DELAY_US;
+			KeDelayExecutionThread(KernelMode, FALSE, &delay);
+		}
+
 		/* Honor the inter-transaction CS cooldown before asserting CS again. */
 		SpiCooldownWait();
 
@@ -162,43 +225,55 @@ static int ec_command_spi(UINT16 command, UINT8 version,
 		}
 
 		/*
-		 * One CS assertion held across the whole exchange: write the request,
-		 * then KEEP CLOCKING (chunk reads, CS still asserted by the lock) and
-		 * scan for the EC's 0xEC frame-start. The EC streams wait-state bytes
-		 * (0xFD/0xFF) while it processes a command; the host must keep clocking
-		 * under the SAME CS until the frame appears. Reading one fixed window and
-		 * then deasserting + re-requesting (the old behavior) collides with the
-		 * EC's in-progress response and makes it log "SPI rx bad data" /
-		 * "Invalid version number". This mirrors Linux cros_ec_spi wait_for_frame.
+		 * One CS assertion for the whole exchange (as Linux): write the request,
+		 * read chunks until 0xEC, then read exactly the header and data_len.
 		 */
-		frame = -1; scanned = 0; total = 0; need = -1;
+		frame = FALSE; rejected = FALSE; badHeader = FALSE; got = 0; need = -1;
+		deadline.QuadPart = KeQueryPerformanceCounter(NULL).QuadPart +
+			(g_PerfFreq.QuadPart * EC_SPI_FRAME_DEADLINE_US) / 1000000;
 		status = SpbWrite(reqbuf, reqlen);
-		while (NT_SUCCESS(status) && total + EC_SPI_RX_CHUNK <= (int)sizeof(rx)) {
-			status = SpbRead(rx + total, EC_SPI_RX_CHUNK);
+
+		while (NT_SUCCESS(status) && !frame) {
+			status = SpbRead(chunk, sizeof(chunk));
 			if (!NT_SUCCESS(status))
 				break;
-			total += EC_SPI_RX_CHUNK;
-
-			if (frame < 0) {
-				for (; scanned < total; scanned++) {
-					if (rx[scanned] == EC_SPI_FRAME_START) {
-						frame = scanned + 1;
-						break;
-					}
+			for (i = 0; i < (int)sizeof(chunk); i++) {
+				if (chunk[i] == EC_SPI_FRAME_START) {
+					frame = TRUE;
+					got = (int)sizeof(chunk) - (i + 1);
+					memcpy(resp, chunk + i + 1, got);
+					break;
+				}
+				if (chunk[i] == EC_SPI_RX_BAD_DATA || chunk[i] == EC_SPI_NOT_READY) {
+					rejected = TRUE;   /* EC dropped the request unexecuted */
+					break;
 				}
 			}
-			if (frame >= 0) {
-				/* Once the header is in, learn the data length and stop when the
-				 * full header+data has been clocked in. */
-				if (need < 0 && total - frame >= (int)sizeof(struct ec_host_response)) {
-					rs = (struct ec_host_response*)(rx + frame);
-					if (rs->struct_version != EC_HOST_RESPONSE_VERSION ||
-						rs->data_len > (UINT16)insize)
-						break;            /* corrupt / too big -> handled below */
-					need = (int)(sizeof(*rs) + rs->data_len);
+			if (rejected)
+				break;
+			if (!frame && KeQueryPerformanceCounter(NULL).QuadPart > deadline.QuadPart)
+				break;                 /* EC never started the response */
+		}
+
+		if (NT_SUCCESS(status) && frame && got < (int)sizeof(*rs)) {
+			status = SpbRead(resp + got, (ULONG)(sizeof(*rs) - got));
+			if (NT_SUCCESS(status))
+				got = (int)sizeof(*rs);
+		}
+		if (NT_SUCCESS(status) && frame) {
+			/* Impossible header: wire corruption. */
+			if (rs->struct_version != EC_HOST_RESPONSE_VERSION ||
+				rs->reserved != 0 ||
+				rs->data_len > sizeof(resp) - sizeof(*rs)) {
+				badHeader = TRUE;
+			}
+			else {
+				need = (int)(sizeof(*rs) + rs->data_len);
+				if (got < need) {
+					status = SpbRead(resp + got, (ULONG)(need - got));
+					if (NT_SUCCESS(status))
+						got = need;
 				}
-				if (need >= 0 && total - frame >= need)
-					break;                /* full response captured */
 			}
 		}
 
@@ -206,44 +281,54 @@ static int ec_command_spi(UINT16 command, UINT8 version,
 		/* CS is now deasserted; start the cooldown clock for the next transaction. */
 		SpiCooldownStamp();
 
-		if (!NT_SUCCESS(status)) {       /* transport failure -> retry */
+		if (rejected) {                  /* EC never ran it -> safe retry */
+			rv = -EC_RES_INVALID_RESPONSE;
+			continue;
+		}
+
+		/* Below here the EC may have run the command. */
+		if (!NT_SUCCESS(status)) {
 			CrosEcBusPrint(DEBUG_LEVEL_ERROR, DBG_IOCTL, "SPI xfer failed %x\n", status);
 			rv = -EC_RES_ERROR;
-			continue;
 		}
-		if (frame < 0 || total - frame < (int)sizeof(struct ec_host_response)) {
-			rv = -EC_RES_INVALID_RESPONSE;     /* never framed within budget -> retry */
-			continue;
+		else if (!frame || badHeader || need < 0 || got < need) {
+			rv = -EC_RES_INVALID_RESPONSE;  /* no frame / corrupt header / short */
 		}
-		rs = (struct ec_host_response*)(rx + frame);
-		if (rs->struct_version != EC_HOST_RESPONSE_VERSION) {
-			rv = -EC_RES_INVALID_RESPONSE;     /* corrupted frame -> retry */
-			continue;
-		}
-		if (rs->data_len > (UINT16)insize)
-			return -EC_RES_RESPONSE_TOO_BIG;   /* real mismatch -> do not retry */
-		if (total - frame < (int)(sizeof(*rs) + rs->data_len)) {
-			rv = -EC_RES_INVALID_RESPONSE;     /* incomplete data -> retry */
-			continue;
+		else {
+			/* Verify checksum over header + data. */
+			csum = 0;
+			for (i = 0; i < need; i++)
+				csum += resp[i];
+			if ((UINT8)csum) {
+				CrosEcBusPrint(DEBUG_LEVEL_INFO, DBG_IOCTL, "SPI response bad checksum\n");
+				rv = -EC_RES_INVALID_CHECKSUM;
+			}
+			else {
+				/* Valid frame, but possibly a stale repeat (see IsStaleFrame). */
+				if (staleSeen < EC_SPI_STALE_RETRIES &&
+					IsStaleFrame(reqbuf, reqlen, command, insize, resp, need)) {
+					staleSeen++;
+					InterlockedIncrement(&ec_xfer_uncertain);
+					rv = -EC_RES_INVALID_RESPONSE;
+					continue;
+				}
+				RememberFrame(reqbuf, reqlen, resp, need);
+				if (EcRejectedRequest(rs->result)) {
+					rv = -EECRESULT - rs->result;
+					continue;
+				}
+				if (rs->result)
+					return -EECRESULT - rs->result;
+				if (rs->data_len > (UINT16)insize)
+					return -EC_RES_RESPONSE_TOO_BIG;   /* verified, so a real mismatch */
+
+				if (indata && rs->data_len)
+					memcpy(indata, resp + sizeof(*rs), rs->data_len);
+				return rs->data_len;
+			}
 		}
 
-		/* Verify checksum over header + data. */
-		csum = 0;
-		for (i = 0; i < (int)(sizeof(*rs) + rs->data_len); i++)
-			csum += ((UINT8*)rs)[i];
-		if ((UINT8)csum) {
-			CrosEcBusPrint(DEBUG_LEVEL_INFO, DBG_IOCTL, "SPI response bad checksum, retrying\n");
-			rv = -EC_RES_INVALID_CHECKSUM;     /* wire corruption -> retry */
-			continue;
-		}
-
-		/* Valid, framed, checksummed response: the EC's result is authoritative. */
-		if (rs->result)
-			return -EECRESULT - rs->result;
-
-		if (indata && rs->data_len)
-			memcpy(indata, rx + frame + sizeof(*rs), rs->data_len);
-		return rs->data_len;
+		InterlockedIncrement(&ec_xfer_uncertain);
 	}
 
 	/* Retries exhausted. */
@@ -312,6 +397,8 @@ NTSTATUS comm_init_spi(WDFDEVICE Device, LARGE_INTEGER ConnectionId)
 	ec_readmem = ec_readmem_spi;
 	ec_max_outsize = EC_LPC_HOST_PACKET_SIZE - sizeof(struct ec_host_request);
 	ec_max_insize = EC_LPC_HOST_PACKET_SIZE - sizeof(struct ec_host_response);
+
+	g_LastFrameLen = 0;
 
 	CrosEcBusPrint(DEBUG_LEVEL_INFO, DBG_INIT, "CrosEC SPI transport ready\n");
 	return STATUS_SUCCESS;
