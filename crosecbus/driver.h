@@ -219,6 +219,25 @@ typedef struct _CROSECBUS_CONTEXT
 
 } CROSECBUS_CONTEXT, *PCROSECBUS_CONTEXT;
 
+//
+// Every EC command is serialized under EcLock. A transfer that never
+// completes (a stuck SPB request) would otherwise hold it forever and block
+// every EC client -- MKBP, Type-C, and drivers that switch rails through the
+// EC, so a stuck transfer during a power transition could hang the system.
+// Waiters give up after CROSEC_ECLOCK_TIMEOUT_MS; the SPB requests
+// themselves are bounded in comm-spi.c.
+//
+#define CROSEC_ECLOCK_TIMEOUT_MS 5000
+
+static __inline NTSTATUS CrosEcAcquireEcLock(PCROSECBUS_CONTEXT pDevice)
+{
+    LONGLONG timeout = -(LONGLONG)CROSEC_ECLOCK_TIMEOUT_MS * 10000;   // relative, 100 ns
+    NTSTATUS status = WdfWaitLockAcquire(pDevice->EcLock, &timeout);
+
+    // STATUS_TIMEOUT is a success code; callers test NT_SUCCESS.
+    return (status == STATUS_TIMEOUT) ? STATUS_IO_TIMEOUT : status;
+}
+
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CROSECBUS_CONTEXT, GetDeviceContext)
 
 //

@@ -53,30 +53,54 @@ static LARGE_INTEGER g_LastXferEnd;  /* perf counter at the last CS deassert */
 
 /* ---- SPB target primitives (synchronous; callers are at PASSIVE_LEVEL) ---- */
 
+/*
+ * Every SPB request is bounded. Without a timeout, a request the controller
+ * never completes (e.g. while it is powering up) blocks this thread forever
+ * with EcLock held, and with it every EC client. A timed-out request is
+ * cancelled by WDF and fails with STATUS_IO_TIMEOUT; the command then takes
+ * the normal retry path. Generous next to a real transfer (well under 1 ms
+ * of clocking, plus a controller D0 transition).
+ */
+#define EC_SPI_SPB_TIMEOUT_MS 1000
+
+static void SpbSendOptions(WDF_REQUEST_SEND_OPTIONS* opts)
+{
+	WDF_REQUEST_SEND_OPTIONS_INIT(opts, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+	WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(opts, WDF_REL_TIMEOUT_IN_MS(EC_SPI_SPB_TIMEOUT_MS));
+}
+
 static NTSTATUS SpbLock(void)
 {
+	WDF_REQUEST_SEND_OPTIONS opts;
+	SpbSendOptions(&opts);
 	return WdfIoTargetSendIoctlSynchronously(g_SpbTarget, NULL,
-		IOCTL_SPB_LOCK_CONTROLLER, NULL, NULL, NULL, NULL);
+		IOCTL_SPB_LOCK_CONTROLLER, NULL, NULL, &opts, NULL);
 }
 
 static NTSTATUS SpbUnlock(void)
 {
+	WDF_REQUEST_SEND_OPTIONS opts;
+	SpbSendOptions(&opts);
 	return WdfIoTargetSendIoctlSynchronously(g_SpbTarget, NULL,
-		IOCTL_SPB_UNLOCK_CONTROLLER, NULL, NULL, NULL, NULL);
+		IOCTL_SPB_UNLOCK_CONTROLLER, NULL, NULL, &opts, NULL);
 }
 
 static NTSTATUS SpbWrite(const void* buf, ULONG len)
 {
 	WDF_MEMORY_DESCRIPTOR md;
+	WDF_REQUEST_SEND_OPTIONS opts;
 	WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&md, (PVOID)buf, len);
-	return WdfIoTargetSendWriteSynchronously(g_SpbTarget, NULL, &md, NULL, NULL, NULL);
+	SpbSendOptions(&opts);
+	return WdfIoTargetSendWriteSynchronously(g_SpbTarget, NULL, &md, NULL, &opts, NULL);
 }
 
 static NTSTATUS SpbRead(void* buf, ULONG len)
 {
 	WDF_MEMORY_DESCRIPTOR md;
+	WDF_REQUEST_SEND_OPTIONS opts;
 	WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&md, buf, len);
-	return WdfIoTargetSendReadSynchronously(g_SpbTarget, NULL, &md, NULL, NULL, NULL);
+	SpbSendOptions(&opts);
+	return WdfIoTargetSendReadSynchronously(g_SpbTarget, NULL, &md, NULL, &opts, NULL);
 }
 
 /* Busy-wait until at least EC_SPI_CS_COOLDOWN_US has elapsed since the previous

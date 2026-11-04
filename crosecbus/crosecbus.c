@@ -107,7 +107,12 @@ static NTSTATUS CrosEcCmdXferStatus(
 		}
 
 		InterlockedIncrement64(&pDevice->KernelAccessesWaiting);
-		WdfWaitLockAcquire(pDevice->EcLock, NULL);
+		NTSTATUS lockStatus = CrosEcAcquireEcLock(pDevice);
+		if (!NT_SUCCESS(lockStatus)) {
+			InterlockedDecrement64(&pDevice->KernelAccessesWaiting);
+			CrosEcBusPrint(DEBUG_LEVEL_ERROR, DBG_IOCTL, "EC lock wait timed out (command 0x%x)\n", Msg->Command);
+			return lockStatus;
+		}
 
 		int cmdstatus = ec_command_proto((UINT16)Msg->Command, (UINT8)Msg->Version, Msg->Data, Msg->OutSize, Msg->Data, Msg->InSize);
 
@@ -151,7 +156,10 @@ static INT CrosEcReadMem(
 
 	// Serialize with every other EC transfer (the SPI transport keeps shared state).
 	InterlockedIncrement64(&pDevice->KernelAccessesWaiting);
-	WdfWaitLockAcquire(pDevice->EcLock, NULL);
+	if (!NT_SUCCESS(CrosEcAcquireEcLock(pDevice))) {
+		InterlockedDecrement64(&pDevice->KernelAccessesWaiting);
+		return -EC_RES_TIMEOUT;
+	}
 	rv = ec_readmem(offset, bytes, dest);
 	InterlockedDecrement64(&pDevice->KernelAccessesWaiting);
 	WdfWaitLockRelease(pDevice->EcLock);
