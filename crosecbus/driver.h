@@ -94,7 +94,10 @@ typedef struct CSVivaldiSettingsArg {
 #include <poppack.h>
 
 #define CROSEC_EVENT_VERSION_1 1
-#define CROSEC_MATRIX_MAX 16
+// Max keyboard matrix columns delivered per event. 18 covers the widest cros
+// keyboards (8x18 on v30 boards). MUST stay in sync with every consumer of the
+// CROSEC_EVENT ABI (crosecevents, croskeyboard3-arm).
+#define CROSEC_MATRIX_MAX 18
 
 typedef enum _CROSEC_EVENT_TYPE {
     CrosEcEventKeyMatrix = 0,
@@ -201,6 +204,8 @@ typedef struct _CROSECBUS_CONTEXT
 
     WDFINTERRUPT Interrupt;
     BOOLEAN FoundSyncGPIO;
+    UINT8 KeyboardCols;   // EC keyboard matrix column count (MKBP_INFO), 0 until known
+    UINT8 EventVersion;   // highest supported EC_CMD_GET_NEXT_EVENT version (0 or 1)
     PCALLBACK_OBJECT CSButtonsCallback;
 
     WDFWAITLOCK EventRegistrationLock;
@@ -213,6 +218,25 @@ typedef struct _CROSECBUS_CONTEXT
     BOOLEAN hostSleepV1;
 
 } CROSECBUS_CONTEXT, *PCROSECBUS_CONTEXT;
+
+//
+// Every EC command is serialized under EcLock. A transfer that never
+// completes (a stuck SPB request) would otherwise hold it forever and block
+// every EC client -- MKBP, Type-C, and drivers that switch rails through the
+// EC, so a stuck transfer during a power transition could hang the system.
+// Waiters give up after CROSEC_ECLOCK_TIMEOUT_MS; the SPB requests
+// themselves are bounded in comm-spi.c.
+//
+#define CROSEC_ECLOCK_TIMEOUT_MS 5000
+
+static __inline NTSTATUS CrosEcAcquireEcLock(PCROSECBUS_CONTEXT pDevice)
+{
+    LONGLONG timeout = -(LONGLONG)CROSEC_ECLOCK_TIMEOUT_MS * 10000;   // relative, 100 ns
+    NTSTATUS status = WdfWaitLockAcquire(pDevice->EcLock, &timeout);
+
+    // STATUS_TIMEOUT is a success code; callers test NT_SUCCESS.
+    return (status == STATUS_TIMEOUT) ? STATUS_IO_TIMEOUT : status;
+}
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CROSECBUS_CONTEXT, GetDeviceContext)
 
