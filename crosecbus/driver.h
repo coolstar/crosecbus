@@ -205,7 +205,7 @@ typedef struct _CROSECBUS_CONTEXT
     WDFINTERRUPT Interrupt;
     BOOLEAN FoundSyncGPIO;
     UINT8 KeyboardCols;   // EC keyboard matrix column count (MKBP_INFO), 0 until known
-    UINT8 EventVersion;   // highest supported EC_CMD_GET_NEXT_EVENT version (0 or 1)
+    UINT8 EventVersion;   // EC_CMD_GET_NEXT_EVENT version in use (0-3)
     PCALLBACK_OBJECT CSButtonsCallback;
 
     WDFWAITLOCK EventRegistrationLock;
@@ -214,7 +214,20 @@ typedef struct _CROSECBUS_CONTEXT
 
     //S0IX Notify
     ACPI_INTERFACE_STANDARD2 S0ixNotifyAcpiInterface;
-    BOOLEAN isInS0ix;
+    BOOLEAN S0ixNotifyRegistered;   // RegisterForDeviceNotifications succeeded
+    // 1 while the EC has been told the host is in S0ix. Touched from the ACPI
+    // notify callback, the EC interrupt and the re-arm timer: use Interlocked*.
+    volatile LONG isInS0ix;
+    // 1 between Windows' LPS0 entry (0x81/1) and exit (0x82/2) notifies, i.e.
+    // while Windows itself is in Modern Standby. Interlocked* as above.
+    volatile LONG lps0Active;
+    // 1 while S0IX_SUSPEND is being sent; an EC interrupt reporting user input
+    // in that window sets s0ixWakeDuringSuspend, so the suspend is undone.
+    volatile LONG s0ixSuspending;
+    volatile LONG s0ixWakeDuringSuspend;
+    // Re-sends S0IX_SUSPEND after the EC interrupt resumed the EC for a
+    // non-user wake (AC, battery...) while Windows stays in standby.
+    WDFTIMER S0ixRearmTimer;
     BOOLEAN hostSleepV1;
 
 } CROSECBUS_CONTEXT, *PCROSECBUS_CONTEXT;
@@ -232,7 +245,13 @@ typedef struct _CROSECBUS_CONTEXT
 static __inline NTSTATUS CrosEcAcquireEcLock(PCROSECBUS_CONTEXT pDevice)
 {
     LONGLONG timeout = -(LONGLONG)CROSEC_ECLOCK_TIMEOUT_MS * 10000;   // relative, 100 ns
-    NTSTATUS status = WdfWaitLockAcquire(pDevice->EcLock, &timeout);
+    NTSTATUS status;
+
+    // Released (between OnReleaseHardware and the next OnPrepareHardware).
+    if (pDevice->EcLock == NULL)
+        return STATUS_DEVICE_NOT_READY;
+
+    status = WdfWaitLockAcquire(pDevice->EcLock, &timeout);
 
     // STATUS_TIMEOUT is a success code; callers test NT_SUCCESS.
     return (status == STATUS_TIMEOUT) ? STATUS_IO_TIMEOUT : status;

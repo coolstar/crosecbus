@@ -45,9 +45,12 @@ static WDFIOTARGET g_SpbTarget = NULL;
 static LARGE_INTEGER g_PerfFreq;     /* perf-counter ticks/sec (0 until init) */
 static LARGE_INTEGER g_LastXferEnd;  /* perf counter at the last CS deassert */
 
-/* Retries. A lost response usually means the EC never saw the request, so all
- * commands are retried; ec_xfer_uncertain lets the MKBP handler resync the
- * matrix (once the queue is empty) in case an event was lost anyway. */
+/* Retries. A request the EC provably rejected (0xFB/0xFC, a header/checksum
+ * error result, or a stale repeat of the previous reply) is always re-sent.
+ * After a lost, short or corrupt response the EC may already have run the
+ * command, so commands with side effects are not re-sent then (see
+ * EcCmdSafeToRepeat); ec_xfer_uncertain lets the MKBP handler resync its state
+ * (once the queue is empty) in case an event was lost anyway. */
 #define EC_SPI_CMD_RETRIES 5
 #define EC_SPI_RETRY_DELAY_US 2000  /* let the EC settle (edk2 CrosEcLib) */
 
@@ -175,6 +178,75 @@ static void RememberFrame(const UINT8* req, ULONG reqlen, const UINT8* frame, in
 	g_LastReqLen = reqlen;
 	RtlCopyMemory(g_LastFrame, frame, len);
 	g_LastFrameLen = len;
+}
+
+/* Commands with side effects that ec_commands.h here doesn't define (values from
+ * chrome-ec include/ec_commands.h, main). */
+#define EC_CMD_SPI_FLASH_WRITE        0x0012
+#define EC_CMD_SPI_FLASH_ERASE        0x0013
+#define EC_CMD_SPI_FLASH_PROTECT      0x0015
+#define EC_CMD_SPI_CONSOLE_SNAPSHOT   0x0097
+#define EC_CMD_SPI_CONSOLE_READ       0x0098
+#define EC_CMD_SPI_BATTERY_CUT_OFF    0x0099
+#define EC_CMD_SPI_I2C_PASSTHRU       0x009E
+#define EC_CMD_SPI_VBOOT_HASH         0x002A
+#define EC_CMD_SPI_ENTERING_MODE      0x00B6
+#define EC_CMD_SPI_CEC_WRITE_MSG      0x00B8
+#define EC_CMD_SPI_CEC_READ_MSG       0x00B9
+#define EC_CMD_SPI_REBOOT             0x00D1
+#define EC_CMD_SPI_REBOOT_EC          0x00D2
+#define EC_CMD_SPI_USB_PD_CONTROL     0x0101
+#define EC_CMD_SPI_USB_PD_FW_UPDATE   0x0110
+#define EC_CMD_SPI_RWSIG_ACTION       0x011D
+#define EC_CMD_SPI_REBOOT_AP_ON_G3    0x0127
+#define EC_CMD_SPI_TYPEC_CONTROL      0x0132
+
+/*
+ * Whether a command may be sent again when the EC may already have run it.
+ * Most commands are reads or writes of an absolute value, and child drivers
+ * (battery, charger, PD, thermal...) rely on a glitched read being retried, so
+ * the default is yes. The exceptions are commands that act (reboot, flash,
+ * battery cut-off, PD role/mux control), that dequeue or clear state the host
+ * would then lose (console read, host-event clear, ACPI query, motion FIFO), and
+ * passthrough to another chip, whose command set we can't judge. GET_NEXT_EVENT
+ * dequeues too, but a lost event is covered by the ec_xfer_uncertain resync, so
+ * it stays retryable.
+ */
+static BOOLEAN EcCmdSafeToRepeat(UINT16 command)
+{
+	if (command >= EC_CMD_PASSTHRU_OFFSET(1))
+		return FALSE;   /* forwarded to a PD chip or similar */
+
+	switch (command) {
+	case EC_CMD_SPI_FLASH_WRITE:
+	case EC_CMD_SPI_FLASH_ERASE:
+	case EC_CMD_SPI_FLASH_PROTECT:
+	case EC_CMD_SPI_CONSOLE_SNAPSHOT:
+	case EC_CMD_SPI_CONSOLE_READ:
+	case EC_CMD_SPI_BATTERY_CUT_OFF:
+	case EC_CMD_SPI_I2C_PASSTHRU:
+	case EC_CMD_SPI_VBOOT_HASH:
+	case EC_CMD_SPI_ENTERING_MODE:
+	case EC_CMD_SPI_CEC_WRITE_MSG:
+	case EC_CMD_SPI_CEC_READ_MSG:
+	case EC_CMD_SPI_REBOOT:
+	case EC_CMD_SPI_REBOOT_EC:
+	case EC_CMD_SPI_USB_PD_CONTROL:
+	case EC_CMD_SPI_USB_PD_FW_UPDATE:
+	case EC_CMD_SPI_RWSIG_ACTION:
+	case EC_CMD_SPI_REBOOT_AP_ON_G3:
+	case EC_CMD_SPI_TYPEC_CONTROL:
+	case EC_CMD_ACPI_QUERY_EVENT:
+	case EC_CMD_HOST_EVENT_CLEAR:
+	case EC_CMD_HOST_EVENT_CLEAR_B:
+	case EC_CMD_HOST_EVENT:
+	case EC_CMD_MOTION_SENSE_CMD:
+	case EC_CMD_MKBP_SIMULATE_KEY:
+	case EC_CMD_KEYBOARD_FACTORY_TEST:
+		return FALSE;
+	default:
+		return TRUE;
+	}
 }
 
 /* Results meaning the request arrived corrupted, so the EC never ran it. */
@@ -353,6 +425,10 @@ static int ec_command_spi(UINT16 command, UINT8 version,
 		}
 
 		InterlockedIncrement(&ec_xfer_uncertain);
+
+		/* The EC may have acted on it: don't run side effects twice. */
+		if (!EcCmdSafeToRepeat(command))
+			return rv;
 	}
 
 	/* Retries exhausted. */

@@ -2027,6 +2027,39 @@ union ec_response_get_next_data_v1 {
 	UINT8 cec_message[16];
 };
 
+union ec_response_get_next_data_v3 {
+	UINT8 key_matrix[18];
+
+	/* Unaligned */
+	UINT32 host_event;
+	UINT64 host_event64;
+
+	struct {
+		/* For aligning the fifo_info */
+		UINT8 reserved[3];
+		struct ec_response_motion_sense_fifo_info info;
+	} sensor_fifo;
+
+	UINT32 buttons;
+
+	UINT32 switches;
+
+	UINT32 fp_events;
+
+	UINT32 sysrq;
+
+	/* CEC events from enum mkbp_cec_event */
+	UINT32 cec_events;
+
+	UINT8 cec_message[16];
+
+	struct {
+		INT64 value;
+		UINT32 samples;
+		UINT8 channel_id;
+	} pwrmon_data;
+};
+
 struct ec_response_get_next_event {
 	UINT8 event_type;
 	/* Followed by event data if any */
@@ -2037,6 +2070,11 @@ struct ec_response_get_next_event_v1 {
 	UINT8 event_type;
 	/* Followed by event data if any */
 	union ec_response_get_next_data_v1 data;
+};
+struct ec_response_get_next_event_v3 {
+	UINT8 event_type;
+	/* Followed by event data if any */
+	union ec_response_get_next_data_v3 data;
 };
 #include <poppack.h>
 
