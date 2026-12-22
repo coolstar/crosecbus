@@ -123,7 +123,7 @@ NTSTATUS CrosECIoctlXCmd(_In_ PCROSECBUS_CONTEXT pDevice, _In_ WDFREQUEST Reques
 		return STATUS_RETRY; //Userland should retry later.
 	}
 
-	WdfWaitLockAcquire(pDevice->EcLock, NULL);
+	NT_RETURN_IF_NTSTATUS_FAILED(CrosEcAcquireEcLock(pDevice));
 
 	RtlCopyMemory(outCmd, cmd, sizeof(*cmd)); //Copy header
 
@@ -159,14 +159,16 @@ NTSTATUS CrosECIoctlXCmd(_In_ PCROSECBUS_CONTEXT pDevice, _In_ WDFREQUEST Reques
 	return STATUS_SUCCESS;
 }
 
-NTSTATUS CrosECIoctlReadMem(_In_ WDFREQUEST Request) {
+NTSTATUS CrosECIoctlReadMem(_In_ PCROSECBUS_CONTEXT pDevice, _In_ WDFREQUEST Request) {
 	PCROSEC_READMEM rq, rs;
 	NT_RETURN_IF_NTSTATUS_FAILED(WdfRequestRetrieveInputBuffer(Request, sizeof(*rq), (PVOID*)&rq, NULL));
 	NT_RETURN_IF_NTSTATUS_FAILED(WdfRequestRetrieveOutputBuffer(Request, sizeof(*rs), (PVOID*)&rs, NULL));
 
 	NT_RETURN_IF(STATUS_INVALID_ADDRESS, (rq->offset + rq->bytes) > CROSEC_MEMMAP_SIZE);
 
+	NT_RETURN_IF_NTSTATUS_FAILED(CrosEcAcquireEcLock(pDevice));
 	int res = ec_readmem(rq->offset, rq->bytes, rs->buffer);
+	WdfWaitLockRelease(pDevice->EcLock);
 
 	CrosEcBusPrint(DEBUG_LEVEL_INFO, DBG_IOCTL, "%!FUNC! Request 0x%p Offset 0x%x Buffer %d Result %d",
 		Request, rq->offset, rq->bytes, res);
@@ -201,7 +203,7 @@ VOID CrosECEvtIoDeviceControl(_In_ WDFQUEUE Queue,
 		break;
 	}
 	case IOCTL_CROSEC_RDMEM: {
-		Status = CrosECIoctlReadMem(Request);
+		Status = CrosECIoctlReadMem(deviceContext, Request);
 		break;
 	}
 	}

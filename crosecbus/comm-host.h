@@ -27,6 +27,10 @@ extern int (*ec_command_proto)(UINT16 command, UINT8 version,
  */
 extern int (*ec_readmem)(int offset, int bytes, void* dest);
 
+/* Bumped when a response was lost after the EC may have run the command; the
+ * MKBP handler resyncs the key matrix when it moves. */
+extern volatile LONG ec_xfer_uncertain;
+
 /* SPI transport (comm-spi.c). comm_init_spi opens the SPB connection and installs
  * the SPI host-command ops; comm_release_spi closes it. Available on all arches. */
 NTSTATUS comm_init_spi(WDFDEVICE Device, LARGE_INTEGER ConnectionId);

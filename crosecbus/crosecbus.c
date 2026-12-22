@@ -14,6 +14,7 @@ int (*ec_command_proto)(UINT16 command, UINT8 version,
 	const void* outdata, int outsize,
 	void* indata, int insize);
 int (*ec_readmem)(int offset, int bytes, void* dest);
+volatile LONG ec_xfer_uncertain;
 
 #define bool int
 #define MS_IN_US 1000
@@ -106,7 +107,12 @@ static NTSTATUS CrosEcCmdXferStatus(
 		}
 
 		InterlockedIncrement64(&pDevice->KernelAccessesWaiting);
-		WdfWaitLockAcquire(pDevice->EcLock, NULL);
+		NTSTATUS lockStatus = CrosEcAcquireEcLock(pDevice);
+		if (!NT_SUCCESS(lockStatus)) {
+			InterlockedDecrement64(&pDevice->KernelAccessesWaiting);
+			CrosEcBusPrint(DEBUG_LEVEL_ERROR, DBG_IOCTL, "EC lock wait timed out (command 0x%x)\n", Msg->Command);
+			return lockStatus;
+		}
 
 		int cmdstatus = ec_command_proto((UINT16)Msg->Command, (UINT8)Msg->Version, Msg->Data, Msg->OutSize, Msg->Data, Msg->InSize);
 
@@ -115,6 +121,9 @@ static NTSTATUS CrosEcCmdXferStatus(
 
 		if (cmdstatus >= 0) {
 			return STATUS_SUCCESS;
+		}
+		else if (cmdstatus == -EECRESULT - EC_RES_UNAVAILABLE) {
+			return CROSEC_STATUS_UNAVAILABLE;   // e.g. GET_NEXT_EVENT: queue empty
 		}
 		else {
 			CrosEcBusPrint(DEBUG_LEVEL_ERROR, DBG_IOCTL, "EC Returned Error: %d\n", cmdstatus);
@@ -143,8 +152,18 @@ static INT CrosEcReadMem(
 	OUT PVOID dest
 )
 {
-	UNREFERENCED_PARAMETER(pDevice);
-	return ec_readmem(offset, bytes, dest);
+	INT rv;
+
+	// Serialize with every other EC transfer (the SPI transport keeps shared state).
+	InterlockedIncrement64(&pDevice->KernelAccessesWaiting);
+	if (!NT_SUCCESS(CrosEcAcquireEcLock(pDevice))) {
+		InterlockedDecrement64(&pDevice->KernelAccessesWaiting);
+		return -EC_RES_TIMEOUT;
+	}
+	rv = ec_readmem(offset, bytes, dest);
+	InterlockedDecrement64(&pDevice->KernelAccessesWaiting);
+	WdfWaitLockRelease(pDevice->EcLock);
+	return rv;
 }
 
 static NTSTATUS CrosEcRegisterEventCallback(
@@ -572,7 +591,8 @@ static NTSTATUS send_ec_command(
 	UINT8* in,
 	size_t inSize)
 {
-	PCROSEC_COMMAND msg = (PCROSEC_COMMAND)ExAllocatePoolWithTag(NonPagedPool, sizeof(CROSEC_COMMAND) + max(outSize, inSize), CROSECBUS_POOL_TAG);
+	// Zeroed: the EC may return fewer than inSize bytes.
+	PCROSEC_COMMAND msg = (PCROSEC_COMMAND)ExAllocatePoolZero(NonPagedPool, sizeof(CROSEC_COMMAND) + max(outSize, inSize), CROSECBUS_POOL_TAG);
 	if (!msg) {
 		return STATUS_NO_MEMORY;
 	}
@@ -633,6 +653,34 @@ Status
 
 	send_ec_command(pDevice, EC_CMD_MOTION_SENSE_CMD, 1, (UINT8*)&params, sizeof(params), (UINT8*)&resp, sizeof(resp)); //Ignore response as device may not have sensors
 
+	// Learn the keyboard matrix width and pick the widest GET_NEXT_EVENT the EC
+	// supports. The legacy v0 event carries only 13 columns; v1 carries 16, enough
+	// to reach Ctrl/Alt (cols 13-14) on the 8x18 v30 matrix. The KEY_MATRIX handler
+	// forwards min(width, event-capacity) columns.
+	struct ec_params_mkbp_info kbInfoParams = { 0 };
+	struct ec_response_mkbp_info kbInfo = { 0 };
+	kbInfoParams.info_type = EC_MKBP_INFO_KBD;
+	pDevice->KeyboardCols = 13;   // legacy default if the EC exposes no keyboard
+	if (NT_SUCCESS(send_ec_command(pDevice, EC_CMD_MKBP_INFO, 0,
+			(UINT8*)&kbInfoParams, sizeof(kbInfoParams),
+			(UINT8*)&kbInfo, sizeof(kbInfo))) &&
+		kbInfo.cols > 0 && kbInfo.cols <= CROSEC_MATRIX_MAX) {
+		pDevice->KeyboardCols = (UINT8)kbInfo.cols;
+	}
+
+	// Only use GET_NEXT_EVENT v1 if the EC advertises it; otherwise stay on v0 so
+	// we never break event delivery on an EC that lacks the newer event.
+	struct ec_params_get_cmd_versions_v1 evReq = { 0 };
+	struct ec_response_get_cmd_versions evResp = { 0 };
+	evReq.cmd = EC_CMD_GET_NEXT_EVENT;
+	pDevice->EventVersion = 0;
+	if (NT_SUCCESS(send_ec_command(pDevice, EC_CMD_GET_CMD_VERSIONS, 1,
+			(UINT8*)&evReq, sizeof(evReq),
+			(UINT8*)&evResp, sizeof(evResp))) &&
+		(evResp.version_mask & EC_VER_MASK(1))) {
+		pDevice->EventVersion = 1;
+	}
+
 	return status;
 }
 
@@ -666,6 +714,41 @@ Status
 	return status;
 }
 
+/*
+ * Publish the live key matrix (MKBP_INFO CURRENT) as a KEY_MATRIX event, for
+ * when a GET_NEXT_EVENT response may have been lost.
+ */
+static VOID CrosEcResyncKeyMatrix(
+	IN PCROSECBUS_CONTEXT pDevice
+)
+{
+	struct ec_params_mkbp_info params = { 0 };
+	UINT8 matrix[CROSEC_MATRIX_MAX] = { 0 };
+	CROSEC_EVENT notification;
+	UINT8 readCols = pDevice->KeyboardCols;   // the EC returns the full matrix
+	// Publish the same width as the GET_NEXT_EVENT path, so it never changes.
+	UINT8 maxCols = pDevice->EventVersion >= 1 ?
+		(UINT8)RTL_FIELD_SIZE(struct ec_response_get_next_event_v1, data.key_matrix) : 13;
+	UINT8 cols = min(readCols, maxCols);
+
+	if (readCols == 0 || readCols > CROSEC_MATRIX_MAX)
+		return;
+
+	params.info_type = EC_MKBP_INFO_CURRENT;
+	params.event_type = EC_MKBP_EVENT_KEY_MATRIX;
+	if (!NT_SUCCESS(send_ec_command(pDevice, EC_CMD_MKBP_INFO, 0,
+			(UINT8*)&params, sizeof(params), matrix, readCols)))
+		return;
+
+	RtlZeroMemory(&notification, sizeof(notification));
+	notification.Size = sizeof(notification);
+	notification.Version = CROSEC_EVENT_VERSION_1;
+	notification.Type = CrosEcEventKeyMatrix;
+	notification.Data.KeyMatrix.Length = cols;
+	RtlCopyMemory(notification.Data.KeyMatrix.Matrix, matrix, cols);
+	CrosEcPublishEvent(pDevice, &notification);
+}
+
 BOOLEAN OnInterruptIsr(
 	WDFINTERRUPT Interrupt,
 	ULONG MessageID) {
@@ -677,6 +760,8 @@ BOOLEAN OnInterruptIsr(
 	struct ec_response_host_event_mask r = { 0 };
 	NTSTATUS status;
 	int drained;
+	LONG uncertainBefore;
+	BOOLEAN queueEmpty = FALSE;
 
 	/*
 	 * On this board the GpioInt is the EC's host-event line (level, active-low):
@@ -719,13 +804,21 @@ BOOLEAN OnInterruptIsr(
 	 * cros_ec, which loops on the has-more bit rather than polling until empty.)
 	 * Bounded so a misbehaving EC can't wedge the ISR.
 	 */
+	uncertainBefore = ec_xfer_uncertain;
 	for (drained = 0; drained < 64; drained++) {
-		struct ec_response_get_next_event event = { 0 };
+		// Read into the v1 layout (key_matrix[16]) but request whichever version the
+		// EC actually supports (see OnD0Entry). v1 delivers the high columns --
+		// Ctrl/Alt at cols 13-14 on the 8x18 v30 matrix -- that the 13-column v0
+		// event dropped; on a v0-only EC the EC just fills the first 13.
+		struct ec_response_get_next_event_v1 event = { 0 };
 		UINT8 type;
-		status = send_ec_command(pDevice, EC_CMD_GET_NEXT_EVENT, 0, NULL, 0,
-			(UINT8*)&event, sizeof(event));
-		if (!NT_SUCCESS(status))
+		status = send_ec_command(pDevice, EC_CMD_GET_NEXT_EVENT,
+			pDevice->EventVersion, NULL, 0, (UINT8*)&event, sizeof(event));
+		if (!NT_SUCCESS(status)) {
+			if (status == CROSEC_STATUS_UNAVAILABLE)
+				queueEmpty = TRUE;
 			break;
+		}
 
 		handled = TRUE;
 		type = event.event_type & EC_MKBP_EVENT_TYPE_MASK;
@@ -755,15 +848,22 @@ BOOLEAN OnInterruptIsr(
 		else if (type == EC_MKBP_EVENT_KEY_MATRIX) {
 			CROSEC_EVENT notification;
 
+			// Forward as many columns as the keyboard has, capped at what the
+			// negotiated event carries (v1 => 16, v0 => 13). The EC fills only the
+			// real columns, so clamping here keeps stale tail bytes out of range.
+			UINT8 maxCols = pDevice->EventVersion >= 1 ?
+				(UINT8)sizeof(event.data.key_matrix) : 13;
+			UINT8 cols = pDevice->KeyboardCols;
+			if (cols == 0 || cols > maxCols)
+				cols = maxCols;
+
 			RtlZeroMemory(&notification, sizeof(notification));
 			notification.Size = sizeof(notification);
 			notification.Version = CROSEC_EVENT_VERSION_1;
 			notification.Type = CrosEcEventKeyMatrix;
-			notification.Data.KeyMatrix.Length =
-				(UINT8)sizeof(event.data.key_matrix);
+			notification.Data.KeyMatrix.Length = cols;
 			RtlCopyMemory(notification.Data.KeyMatrix.Matrix,
-				event.data.key_matrix,
-				sizeof(event.data.key_matrix));
+				event.data.key_matrix, cols);
 			CrosEcPublishEvent(pDevice, &notification);
 		}
 		else if (type == EC_MKBP_EVENT_SWITCH) {
@@ -811,9 +911,19 @@ BOOLEAN OnInterruptIsr(
 		}
 
 		/* No EC_MKBP_HAS_MORE_EVENTS -> that was the last queued event. */
-		if (!(event.event_type & EC_MKBP_HAS_MORE_EVENTS))
+		if (!(event.event_type & EC_MKBP_HAS_MORE_EVENTS)) {
+			queueEmpty = TRUE;
 			break;
+		}
 	}
+
+	/*
+	 * A key event may have been lost during the drain: resync the matrix, but
+	 * only once the EC's queue is known to be empty. Publishing the live state
+	 * while older events are still queued re-orders them (keys pressed twice).
+	 */
+	if (queueEmpty && ec_xfer_uncertain != uncertainBefore)
+		CrosEcResyncKeyMatrix(pDevice);
 
 	return handled;
 }
